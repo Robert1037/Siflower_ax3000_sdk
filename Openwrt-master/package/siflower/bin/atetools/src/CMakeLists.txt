@@ -32,15 +32,9 @@ IF(NAND_SUPPORT)
 	ADD_DEFINITIONS(-DNAND_SUPPORT)
 ENDIF()
 
-find_library(ubi NAMES ubi REQUIRED)
-
 ADD_EXECUTABLE(ate_cmd main.c)
 
-TARGET_LINK_LIBRARIES(ate_cmd ${ubi})
-
 ADD_EXECUTABLE(ate_server ate_server.c)
-
-TARGET_LINK_LIBRARIES(ate_server ${ubi})
 
 INSTALL(TARGETS ate_cmd ate_server
 	RUNTIME DESTINATION bin

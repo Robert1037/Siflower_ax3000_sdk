@@ -130,16 +130,15 @@
 				reg = <0x0 0x20000>;
 			};
 
-			partition@20000 {
-				label = "ubi";
-				reg = <0x20000 0x0>;
-				compatible = "linux,ubi";
+			factory: partition@20000 {
+				label = "factory";
+				reg = <0x20000 0x20000>;
+			};
 
-				volumes {
-					factory: ubi-volume-factory {
-						volname = "factory";
-					};
-				};
+			partition@40000 {
+				label = "ubi";
+				reg = <0x40000 0x0>;
+				compatible = "linux,ubi";
 			};
 		};
 	};

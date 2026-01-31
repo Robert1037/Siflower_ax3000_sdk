@@ -30,17 +30,19 @@
 #include <arpa/inet.h>
 #include <stdint.h>
 #include <dirent.h>
-#include <libubi.h>
 #include <errno.h>
 #include <stdbool.h>
+#ifdef NAND_SUPPORT
+#include <mtd/mtd-user.h>
+#endif
 //#define IFNAME "wlan0"
 char ifname[16] = {"wlan0"};
 
 #ifdef NAND_SUPPORT
-#define UBI_FACTORY "/dev/ubi0_1"
+#define MTD_FACTORY "/dev/mtd1"
 #define CAL_MAX_LEN 16384
 
-static libubi_t libubi;
+static struct mtd_info_user mtd_info;
 static char data_buf[CAL_MAX_LEN];
 #endif
 
@@ -368,55 +370,41 @@ int32_t do_ioctl(int32_t cmd, struct iwreq *wrq)
 #ifdef NAND_SUPPORT
 int flash_init(void)
 {
-	struct ubi_vol_info vol_info;
-	int ret;
+	int fd, ret;
 
-	libubi = libubi_open();
-
-	if (!libubi) {
-		if (errno == 0)
-			printf("UBI is not present in the system\n");
-		perror("cannot open libubi");
+	fd = open(MTD_FACTORY, O_RDWR);
+	if (fd < 0) {
+		perror("failed to open MTD factory partition");
 		return -1;
 	}
 
-	ret = ubi_probe_node(libubi, UBI_FACTORY);
-	if (ret != 2) {
-		printf("error while probing \"%s\"", UBI_FACTORY);
-		ret = -ENODEV;
-		goto out_libubi;
+	ret = ioctl(fd, MEMGETINFO, &mtd_info);
+	close(fd);
+	if (ret < 0) {
+		perror("MEMGETINFO ioctl failed");
+		return -1;
 	}
 
-	ret = ubi_get_vol_info(libubi, UBI_FACTORY, &vol_info);
-	if (ret) {
-		printf("cannot get information about UBI volume \"%s\"",
-		       UBI_FACTORY);
-		goto out_libubi;
+	if (CAL_MAX_LEN > mtd_info.size) {
+		fprintf(stderr, "CAL_MAX_LEN (%d) exceeds MTD partition size (%u)\n",
+			CAL_MAX_LEN, mtd_info.size);
+		return -1;
 	}
 
-	if (strcmp(vol_info.name, "factory") != 0) {
-		fprintf(stderr, "%s (%s) isn't the factory volume.\n",
-			UBI_FACTORY, vol_info.name);
-		ret = -ENODEV;
-	}
 	return 0;
-out_libubi:
-	libubi_close(libubi);
-	return ret;
 }
 
 void flash_deinit(void)
 {
-	if (libubi)
-		libubi_close(libubi);
 }
 
-int ubi_read_all(void)
+static int mtd_read_all(void)
 {
-	int fd, ret = 0;
-	fd = open(UBI_FACTORY, O_RDONLY);
+	int fd, ret;
+
+	fd = open(MTD_FACTORY, O_RDONLY);
 	if (fd < 0) {
-		perror("failed to open factory volume to read.");
+		perror("failed to open MTD factory to read.");
 		return fd;
 	}
 	memset(data_buf, 0, CAL_MAX_LEN);
@@ -435,7 +423,7 @@ int flash_read(char *buf, unsigned int offset, unsigned int len)
 			offset);
 		return -ERANGE;
 	}
-	ret = ubi_read_all();
+	ret = mtd_read_all();
 	if (ret)
 		return ret;
 	memcpy(buf, data_buf + offset, len);
@@ -446,56 +434,57 @@ int flash_write(const char *buf, unsigned int offset, unsigned int len)
 {
 	int ret;
 	int fd;
-	int wr_len = CAL_MAX_LEN;
-	char *wr_buf = data_buf;
+	struct erase_info_user erase;
+	unsigned int erase_len;
+
 	if (offset + len > CAL_MAX_LEN) {
 		fprintf(stderr, "writing %u to %u is out of bound.\n", len,
 			offset);
 		return -ERANGE;
 	}
 
-	ret = ubi_read_all();
+	ret = mtd_read_all();
 	if (ret)
 		return ret;
 
 	memcpy(data_buf + offset, buf, len);
 
-	fd = open(UBI_FACTORY, O_RDWR);
-	if (fd == -1) {
-		perror("failed to open volume");
-		return errno;
-	}
-	ret = ubi_update_start(libubi, fd, CAL_MAX_LEN);
-	if (ret) {
-		fprintf(stderr, "cannot start volume update: %d", ret);
-		goto out;
+	fd = open(MTD_FACTORY, O_RDWR);
+	if (fd < 0) {
+		perror("failed to open MTD factory to write");
+		return -1;
 	}
 
-	while (wr_len) {
-		ret = write(fd, wr_buf, len);
-		if (ret < 0) {
-			if (errno == EINTR) {
-				fprintf(stderr, "do not interrupt me!");
-				continue;
-			}
-			perror("error writing to the volume.");
-			ret = errno;
-			goto out;
-		}
+	erase_len = (CAL_MAX_LEN + mtd_info.erasesize - 1)
+		    / mtd_info.erasesize * mtd_info.erasesize;
+	erase.start = 0;
+	erase.length = erase_len;
 
-		if (ret == 0) {
-			perror("error writing to the volume.");
-			ret = -EINVAL;
-			goto out;
-		}
-
-		wr_len -= ret;
-		wr_buf += ret;
+	ret = ioctl(fd, MEMERASE, &erase);
+	if (ret < 0) {
+		perror("MEMERASE ioctl failed");
+		close(fd);
+		return -1;
 	}
 
-out:
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		perror("lseek failed");
+		close(fd);
+		return -1;
+	}
+
+	ret = write(fd, data_buf, CAL_MAX_LEN);
 	close(fd);
-	return ret;
+	if (ret < 0) {
+		perror("failed to write MTD factory");
+		return -1;
+	}
+	if (ret != CAL_MAX_LEN) {
+		fprintf(stderr, "short write: %d of %d bytes\n", ret, CAL_MAX_LEN);
+		return -1;
+	}
+
+	return 0;
 }
 #endif
 
